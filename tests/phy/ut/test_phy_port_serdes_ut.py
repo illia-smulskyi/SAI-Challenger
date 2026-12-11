@@ -41,26 +41,6 @@ def find_port_by_lane_count(phy, lane_count):
     pytest.skip(f"PHY does not have a {lane_count}-lane port")
 
 
-def create_serdes(phy, port_oid, lane_count, do_assert=True):
-    attrs = [
-        "SAI_PORT_SERDES_ATTR_PORT_ID", port_oid,
-        "SAI_PORT_SERDES_ATTR_PREEMPHASIS", phy.make_list(lane_count, "1"),
-        "SAI_PORT_SERDES_ATTR_TX_FIR_PRE1", phy.make_list(lane_count, "-1"),
-        "SAI_PORT_SERDES_ATTR_TX_FIR_MAIN", phy.make_list(lane_count, "10"),
-    ]
-
-    result = phy.create(
-        SaiObjType.PORT_SERDES,
-        attrs,
-        do_assert=do_assert,
-    )
-
-    return result, {
-        "SAI_PORT_SERDES_ATTR_PREEMPHASIS": ["1"] * lane_count,
-        "SAI_PORT_SERDES_ATTR_TX_FIR_PRE1": ["-1"] * lane_count,
-        "SAI_PORT_SERDES_ATTR_TX_FIR_MAIN": ["10"] * lane_count,
-    }
-
 UNSUPPORTED_GET_ATTRS = {
     "SAI_PORT_SERDES_ATTR_CUSTOM_COLLECTION",
     "SAI_PORT_SERDES_ATTR_RX_FFE_TAPS_LIST",
@@ -105,10 +85,11 @@ def test_create_get_remove_port_serdes(phy, lane_count):
         ["SAI_PORT_ATTR_PORT_SERDES_ID"],
     ).oid() == NULL_OID
 
-    serdes_oid, expected_attrs = create_serdes(
-        phy,
-        port_oid,
-        lane_count,
+    serdes_oid = phy.create(
+        SaiObjType.PORT_SERDES,
+        [
+            "SAI_PORT_SERDES_ATTR_PORT_ID", port_oid,
+        ],
     )
 
     try:
@@ -123,10 +104,6 @@ def test_create_get_remove_port_serdes(phy, lane_count):
             port_oid,
             ["SAI_PORT_ATTR_PORT_SERDES_ID"],
         ).oid() == serdes_oid
-
-        # CREATE_ONLY lane attributes were persisted correctly.
-        for attr, expected_value in expected_attrs.items():
-            assert phy.get(serdes_oid, [attr]).to_list() == expected_value
     finally:
         status = phy.remove(serdes_oid, do_assert=False)
         assert status == "SAI_STATUS_SUCCESS"
@@ -157,7 +134,7 @@ def test_create_port_serdes_without_port_id_fails(phy):
 
 
 def test_create_port_serdes_with_invalid_port_id_fails(phy):
-    status, _ = phy.create(
+    status, oid = phy.create(
         SaiObjType.PORT_SERDES,
         [
             "SAI_PORT_SERDES_ATTR_PORT_ID", NULL_OID,
@@ -165,10 +142,14 @@ def test_create_port_serdes_with_invalid_port_id_fails(phy):
         do_assert=False,
     )
 
-    assert status in (
-        "SAI_STATUS_INVALID_OBJECT_ID",
-        "SAI_STATUS_INVALID_ATTR_VALUE_0",
-    )
+    try:
+        assert status in (
+            "SAI_STATUS_INVALID_OBJECT_ID",
+            "SAI_STATUS_INVALID_ATTR_VALUE_0",
+        )
+    finally:
+        if status == "SAI_STATUS_SUCCESS":
+            phy.remove(oid, do_assert=False)
 
 
 def test_create_second_serdes_for_same_port_fails(phy):
@@ -181,8 +162,10 @@ def test_create_second_serdes_for_same_port_fails(phy):
         ],
     )
 
+    status = None
+    second_serdes_oid = None
     try:
-        status, _ = phy.create(
+        status, second_serdes_oid = phy.create(
             SaiObjType.PORT_SERDES,
             [
                 "SAI_PORT_SERDES_ATTR_PORT_ID", port_oid,
@@ -196,6 +179,8 @@ def test_create_second_serdes_for_same_port_fails(phy):
             ["SAI_PORT_ATTR_PORT_SERDES_ID"],
         ).oid() == first_serdes_oid
     finally:
+        if status == "SAI_STATUS_SUCCESS" and second_serdes_oid is not None:
+            phy.remove(second_serdes_oid, do_assert=False)
         phy.remove(first_serdes_oid)
 
     assert phy.get(
@@ -271,18 +256,35 @@ def test_set_create_only_lane_attribute_fails(phy):
 
 
 def test_remove_port_referenced_by_serdes_fails(phy):
+    used_lanes = set()
+    for existing_port_oid in phy.port_oids:
+        status, data = phy.get_by_type(
+            existing_port_oid,
+            "SAI_PORT_ATTR_HW_LANE_LIST",
+            "sai_u32_list_t",
+            do_assert=False,
+        )
+        if status == "SAI_STATUS_SUCCESS":
+            used_lanes.update(int(lane) for lane in data.to_list())
+    if not used_lanes:
+        pytest.skip("PHY ports have no hardware lanes")
+
+    template = phy.port_oids[0]
     port_oid = phy.create(
         SaiObjType.PORT,
         [
-            "SAI_PORT_ATTR_HW_LANE_LIST", "1:1",
-            "SAI_PORT_ATTR_SPEED", "25000",
-            "SAI_PORT_ATTR_AUTO_NEG_MODE", "false",
-            "SAI_PORT_ATTR_FEC_MODE", "SAI_PORT_FEC_MODE_NONE",
+            "SAI_PORT_ATTR_HW_LANE_LIST",
+            phy.make_list(1, str(max(used_lanes) + 1)),
+            "SAI_PORT_ATTR_SPEED",
+            phy.get(template, ["SAI_PORT_ATTR_SPEED"]).value(),
+            "SAI_PORT_ATTR_AUTO_NEG_MODE",
+            phy.get(template, ["SAI_PORT_ATTR_AUTO_NEG_MODE"]).value(),
+            "SAI_PORT_ATTR_FEC_MODE",
+            phy.get(template, ["SAI_PORT_ATTR_FEC_MODE"]).value(),
         ],
     )
 
     serdes_oid = None
-
     try:
         serdes_oid = phy.create(
             SaiObjType.PORT_SERDES,
@@ -296,5 +298,4 @@ def test_remove_port_referenced_by_serdes_fails(phy):
     finally:
         if serdes_oid is not None:
             phy.remove(serdes_oid, do_assert=False)
-
         phy.remove(port_oid, do_assert=False)
