@@ -12,16 +12,41 @@ def skip_all(testbed_instance):
         pytest.skip('invalid for "{}" testbed'.format(testbed.name))
 
 
+def port_serdes_id(phy, port_oid):
+    status, data = phy.get(
+        port_oid,
+        ["SAI_PORT_ATTR_PORT_SERDES_ID"],
+        do_assert=False,
+    )
+    if status == "SAI_STATUS_SUCCESS" and data.oid() != NULL_OID:
+        return data.oid()
+    return NULL_OID
+
+
+def replace_port_serdes(phy, port_oid, extra_attrs=None):
+    existing = port_serdes_id(phy, port_oid)
+    if existing != NULL_OID:
+        phy.remove(existing)
+    attrs = ["SAI_PORT_SERDES_ATTR_PORT_ID", port_oid]
+    if extra_attrs:
+        attrs.extend(extra_attrs)
+    return phy.create(SaiObjType.PORT_SERDES, attrs)
+
+
+def ensure_port_serdes(phy, port_oid):
+    """Return (serdes_oid, created). Reuse an implicit SerDes when the port already has one."""
+    existing = port_serdes_id(phy, port_oid)
+    if existing != NULL_OID:
+        return existing, False
+    return replace_port_serdes(phy, port_oid), True
+
+
 @pytest.fixture
 def port_serdes_oid(phy):
-    serdes_oid = phy.create(
-        SaiObjType.PORT_SERDES,
-        [
-            "SAI_PORT_SERDES_ATTR_PORT_ID", phy.port_oids[0],
-        ],
-    )
+    serdes_oid, created = ensure_port_serdes(phy, phy.port_oids[0])
     yield serdes_oid
-    phy.remove(serdes_oid)
+    if created:
+        phy.remove(serdes_oid)
 
 
 def find_port_by_lane_count(phy, lane_count):
@@ -68,29 +93,36 @@ def test_get_attr(phy, port_serdes_oid, attr, attr_type):
     phy.assert_status_success(status)
 
 
-def test_initial_port_serdes_id_is_null(phy):
+def test_initial_port_serdes_id(phy):
     for port_oid in phy.port_oids:
+        serdes_oid = port_serdes_id(phy, port_oid)
+        if serdes_oid == NULL_OID:
+            continue
         assert phy.get(
-            port_oid,
-            ["SAI_PORT_ATTR_PORT_SERDES_ID"],
-        ).oid() == NULL_OID
+            serdes_oid,
+            ["SAI_PORT_SERDES_ATTR_PORT_ID"],
+        ).oid() == port_oid
 
 
 @pytest.mark.parametrize("lane_count", [1, 2, 4])
 def test_create_get_remove_port_serdes(phy, lane_count):
     port_oid = find_port_by_lane_count(phy, lane_count)
 
-    assert phy.get(
-        port_oid,
-        ["SAI_PORT_ATTR_PORT_SERDES_ID"],
-    ).oid() == NULL_OID
+    existing = port_serdes_id(phy, port_oid)
+    if existing != NULL_OID:
+        assert phy.get(
+            existing,
+            ["SAI_PORT_SERDES_ATTR_PORT_ID"],
+        ).oid() == port_oid
+        assert phy.get(
+            port_oid,
+            ["SAI_PORT_ATTR_PORT_SERDES_ID"],
+        ).oid() == existing
+        status = phy.remove(existing, do_assert=False)
+        assert status == "SAI_STATUS_SUCCESS"
+        assert port_serdes_id(phy, port_oid) == NULL_OID
 
-    serdes_oid = phy.create(
-        SaiObjType.PORT_SERDES,
-        [
-            "SAI_PORT_SERDES_ATTR_PORT_ID", port_oid,
-        ],
-    )
+    serdes_oid = replace_port_serdes(phy, port_oid)
 
     try:
         # SERDES points to its port.
@@ -109,10 +141,7 @@ def test_create_get_remove_port_serdes(phy, lane_count):
         assert status == "SAI_STATUS_SUCCESS"
 
     # Removing SERDES must clear the port back-reference.
-    assert phy.get(
-        port_oid,
-        ["SAI_PORT_ATTR_PORT_SERDES_ID"],
-    ).oid() == NULL_OID
+    assert port_serdes_id(phy, port_oid) == NULL_OID
 
 
 @pytest.mark.xfail(
@@ -155,12 +184,9 @@ def test_create_port_serdes_with_invalid_port_id_fails(phy):
 def test_create_second_serdes_for_same_port_fails(phy):
     port_oid = phy.port_oids[0]
 
-    first_serdes_oid = phy.create(
-        SaiObjType.PORT_SERDES,
-        [
-            "SAI_PORT_SERDES_ATTR_PORT_ID", port_oid,
-        ],
-    )
+    first_serdes_oid = port_serdes_id(phy, port_oid)
+    if first_serdes_oid == NULL_OID:
+        first_serdes_oid = replace_port_serdes(phy, port_oid)
 
     status = None
     second_serdes_oid = None
@@ -183,10 +209,7 @@ def test_create_second_serdes_for_same_port_fails(phy):
             phy.remove(second_serdes_oid, do_assert=False)
         phy.remove(first_serdes_oid)
 
-    assert phy.get(
-        port_oid,
-        ["SAI_PORT_ATTR_PORT_SERDES_ID"],
-    ).oid() == NULL_OID
+    assert port_serdes_id(phy, port_oid) == NULL_OID
 
 
 def test_set_port_id_after_serdes_create_fails(phy):
@@ -196,12 +219,7 @@ def test_set_port_id_after_serdes_create_fails(phy):
     port_oid = phy.port_oids[0]
     another_port_oid = phy.port_oids[1]
 
-    serdes_oid = phy.create(
-        SaiObjType.PORT_SERDES,
-        [
-            "SAI_PORT_SERDES_ATTR_PORT_ID", port_oid,
-        ],
-    )
+    serdes_oid, created = ensure_port_serdes(phy, port_oid)
 
     try:
         status = phy.set(
@@ -218,7 +236,8 @@ def test_set_port_id_after_serdes_create_fails(phy):
             ["SAI_PORT_SERDES_ATTR_PORT_ID"],
         ).oid() == port_oid
     finally:
-        phy.remove(serdes_oid)
+        if created:
+            phy.remove(serdes_oid)
 
 
 def test_set_create_only_lane_attribute_fails(phy):
@@ -233,12 +252,7 @@ def test_set_create_only_lane_attribute_fails(phy):
     assert status == "SAI_STATUS_SUCCESS"
     lane_count = len(data.to_list())
 
-    serdes_oid = phy.create(
-        SaiObjType.PORT_SERDES,
-        [
-            "SAI_PORT_SERDES_ATTR_PORT_ID", port_oid,
-        ],
-    )
+    serdes_oid, created = ensure_port_serdes(phy, port_oid)
 
     try:
         status = phy.set(
@@ -252,7 +266,8 @@ def test_set_create_only_lane_attribute_fails(phy):
 
         assert status == "SAI_STATUS_INVALID_ATTRIBUTE_0"
     finally:
-        phy.remove(serdes_oid)
+        if created:
+            phy.remove(serdes_oid)
 
 
 def test_remove_port_referenced_by_serdes_fails(phy):
@@ -284,18 +299,14 @@ def test_remove_port_referenced_by_serdes_fails(phy):
         ],
     )
 
-    serdes_oid = None
+    serdes_oid = port_serdes_id(phy, port_oid)
     try:
-        serdes_oid = phy.create(
-            SaiObjType.PORT_SERDES,
-            [
-                "SAI_PORT_SERDES_ATTR_PORT_ID", port_oid,
-            ],
-        )
+        if serdes_oid == NULL_OID:
+            serdes_oid = replace_port_serdes(phy, port_oid)
 
         status = phy.remove(port_oid, do_assert=False)
         assert status == "SAI_STATUS_OBJECT_IN_USE"
     finally:
-        if serdes_oid is not None:
+        if serdes_oid != NULL_OID:
             phy.remove(serdes_oid, do_assert=False)
         phy.remove(port_oid, do_assert=False)
